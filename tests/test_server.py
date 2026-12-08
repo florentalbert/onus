@@ -39,3 +39,41 @@ async def test_limit_out_of_bounds_is_rejected(mcp_client, api_calls):
     assert result.is_error
     assert api_calls == []  # rejeté avant tout appel réseau
 
+
+# --- Étape 4 -----------------------------------------------------------------
+
+async def test_ctx_is_not_in_schema(mcp_client):
+    tools = {t.name: t for t in (await mcp_client.list_tools()).tools}
+    assert "ctx" not in tools["weekly_volume"].input_schema["properties"]
+
+
+async def test_weekly_volume(mcp_client):
+    result = await mcp_client.call_tool("weekly_volume", {"weeks": 1})
+    data = result.structured_content
+    assert data["seances"] == 3  # il y a 0, 3 et 6 jours
+    assert data["series_ponderees_par_semaine"] == {
+        "chest": 9.0, "quadriceps": 6.0, "triceps": 4.5, "shoulders": 4.5, "glutes": 3.0,
+    }
+
+
+async def test_weekly_volume_reports_progress(mcp_client):
+    updates = []
+
+    async def on_progress(progress, total, message):
+        updates.append((progress, total))
+
+    await mcp_client.call_tool("weekly_volume", {"weeks": 4}, progress_callback=on_progress)
+    assert updates == [(1, 2), (2, 2)]  # 12 séances, 10 par page
+
+
+async def test_exercise_progress(mcp_client):
+    result = await mcp_client.call_tool("exercise_progress", {"exercise": "bench", "weeks": 2})
+    points = result.structured_content["points"]
+    assert len(points) == 5
+    assert [p["meilleure_serie"] for p in points][-1] == "70 kg x 8"  # chronologique
+
+
+async def test_unknown_exercise_tells_the_model_what_to_do(mcp_client):
+    result = await mcp_client.call_tool("exercise_progress", {"exercise": "curl"})
+    assert result.is_error
+    assert "onus://exercise-templates" in result.content[0].text

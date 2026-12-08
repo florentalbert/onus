@@ -7,15 +7,18 @@ Le corps des fonctions, les commentaires et les logs restent invisibles pour le 
 """
 import logging
 import os
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Any
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from analysis import summarize_workout
+from analysis import progression, summarize_workout, weighted_volume
 from api_client import ApiClient, OnusError
 
 # Les logs partent sur stderr. En transport stdio, c'est essentiel : stdout est réservé
@@ -43,6 +46,29 @@ def api() -> ApiClient:
             raise OnusError("ONUS_API_KEY ou ONUS_API_URL absente de l'environnement du serveur.")
         _client = ApiClient(api_key, base_url)
     return _client
+
+
+# --- Cache du catalogue d'exercices ----------------------------------------------------
+
+# Le catalogue (plusieurs centaines de modèles d'exercices, sur plusieurs pages d'API)
+# change rarement. On le charge une fois, puis on le garde 24 h en mémoire, pour ne pas
+# refaire 5 requêtes à chaque appel de weekly_volume ou exercise_progress.
+TEMPLATES_TTL_S = 24 * 3600
+_templates: dict[str, dict] | None = None
+_templates_loaded_at = 0.0
+
+
+async def templates_by_id() -> dict[str, dict]:
+    """Catalogue d'exercices indexé par id, rechargé toutes les 24 h."""
+    global _templates, _templates_loaded_at
+    # time.monotonic() plutôt que time.time() : il ne recule jamais, même si l'horloge
+    # système change (passage à l'heure d'hiver, synchronisation NTP...).
+    if _templates is None or time.monotonic() - _templates_loaded_at > TEMPLATES_TTL_S:
+        items = await api().get_all_exercise_templates()
+        _templates = {t["id"]: t for t in items}
+        _templates_loaded_at = time.monotonic()
+        logger.info("Catalogue chargé : %d exercices", len(_templates))
+    return _templates
 
 
 # --- Serveur MCP -----------------------------------------------------------------------
@@ -75,6 +101,28 @@ mcp = MCPServer("onus", lifespan=lifespan, log_level="INFO")
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 
 
+async def _workouts_since(ctx: Context, weeks: int) -> tuple[datetime, list[dict]]:
+    """Séances des N dernières semaines, en notifiant le client après chaque page lue.
+
+    Ce n'est pas un tool (pas de décorateur @mcp.tool) : c'est une fonction interne,
+    partagée par weekly_volume et exercise_progress. Le modèle ne la voit pas.
+    """
+    since = datetime.now(timezone.utc) - timedelta(weeks=weeks)
+
+    async def on_page(page: int, page_count: int) -> None:
+        # ctx.report_progress envoie une notification MCP « notifications/progress » :
+        # un message JSON-RPC sans id, donc sans réponse attendue. Le client s'en sert
+        # pour afficher une barre de progression ; le modèle, lui, ne la voit jamais.
+        # Elle n'est envoyée que si le client a demandé à suivre la progression (il met
+        # alors un progressToken dans sa requête) ; sinon l'appel ne fait rien.
+        # La valeur `page` augmente à chaque appel, comme l'exige le protocole.
+        await ctx.report_progress(page, total=page_count, message=f"Page {page}/{page_count} de séances lue")
+
+    # get_workouts_since lit les pages de la plus récente à la plus ancienne et s'arrête
+    # dès qu'il dépasse `since` ; il appelle on_page après chaque page.
+    return since, await api().get_workouts_since(since, on_page=on_page)
+
+
 # --- Tools -----------------------------------------------------------------------------
 #
 # Pour chaque tool, le SDK génère un schéma JSON à partir de la signature :
@@ -84,6 +132,7 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 # - Le type de retour compte aussi : avec dict[str, Any] (ou list[dict]), le SDK publie
 #   un schéma de sortie et renvoie le résultat dans `structured_content`, en plus du
 #   texte JSON. Avec un `dict` nu, il n'y aurait que le texte.
+# - Un paramètre de type Context n'apparaît pas dans le schéma : le SDK l'injecte.
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -97,6 +146,70 @@ async def list_recent_workouts(
     # summarize_workout réduit chaque séance à quelques champs : c'est ce résumé, et
     # non la séance complète, qui entre dans le contexte du modèle.
     return [summarize_workout(w) for w in data.get("workouts", [])]
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def weekly_volume(
+    # Injecté par le SDK, absent du schéma : le modèle ne voit que `weeks`.
+    ctx: Context,
+    weeks: Annotated[int, Field(ge=1, le=12, description="Nombre de semaines glissantes à analyser.")] = 4,
+) -> dict[str, Any]:
+    """Volume d'entraînement par groupe musculaire sur les N dernières semaines.
+    Méthode pondérée : une série de travail compte 1 pour le muscle principal et
+    0,5 pour chaque muscle secondaire ; échauffements exclus. Renvoie le total et
+    la moyenne par semaine. Préférer ce tool à la lecture des séances une par une."""
+    # La docstring ci-dessus est la description du tool : c'est elle qui aide le modèle
+    # à choisir ce tool. La dernière phrase l'oriente explicitement vers le calcul côté
+    # serveur plutôt que vers la lecture des séances une par une.
+    since, workouts = await _workouts_since(ctx, weeks)
+    totals = weighted_volume(workouts, await templates_by_id())
+    # Tout le calcul est fait ici : le modèle reçoit une poignée de chiffres au lieu
+    # de plusieurs semaines de séances brutes, ce qui économise son contexte.
+    return {
+        "periode": {"depuis": since.date().isoformat(), "semaines": weeks},
+        "seances": len(workouts),
+        "series_ponderees_total": totals,
+        "series_ponderees_par_semaine": {m: round(v / weeks, 1) for m, v in totals.items()},
+    }
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def exercise_progress(
+    ctx: Context,
+    exercise: Annotated[str, Field(description="Nom ou partie du nom de l'exercice, ex. « Leg Press ».")],
+    weeks: Annotated[int, Field(ge=1, le=26, description="Nombre de semaines à analyser.")] = 8,
+) -> dict[str, Any]:
+    """Évolution d'un exercice : meilleure série et 1RM estimé (Epley) à chaque
+    séance, de la plus ancienne à la plus récente."""
+    # Recherche insensible à la casse, sur une partie du nom, dans les titres du catalogue.
+    # On la fait AVANT de lire les séances : une demande ambiguë échoue sans appel inutile.
+    templates = await templates_by_id()
+    needle = exercise.lower()
+    matches = {tid: t["title"] for tid, t in templates.items() if needle in t["title"].lower()}
+
+    # Les deux erreurs ci-dessous s'adressent au modèle : le message lui dit quoi faire
+    # ensuite. Comme OnusError hérite de ToolError, le client reçoit un résultat
+    # is_error=True avec ce texte, et le modèle peut corriger sa demande puis rappeler
+    # le tool. Avec un ValueError, il ne recevrait que « Error executing tool
+    # exercise_progress », sans savoir pourquoi.
+    if not matches:
+        raise OnusError(
+            f"Aucun exercice ne contient « {exercise} ». "
+            "Consulte la resource onus://exercise-templates pour les noms exacts."
+        )
+    if len(matches) > 5:
+        # Trop vague (ex. « press ») : on donne quelques exemples pour que le modèle
+        # puisse choisir, ou te demander lequel tu voulais dire.
+        examples = ", ".join(sorted(matches.values())[:10])
+        raise OnusError(f"{len(matches)} exercices correspondent à « {exercise} », précise le nom. Exemples : {examples}")
+
+    _, workouts = await _workouts_since(ctx, weeks)
+    return {
+        # Le modèle voit quels exercices ont été retenus : si la recherche a ratissé
+        # trop large, il peut le remarquer et le signaler.
+        "exercices_retenus": sorted(matches.values()),
+        "points": progression(workouts, set(matches)),
+    }
 
 
 # Lancé directement (python server.py), le serveur parle en stdio. Sous l'Inspector,
