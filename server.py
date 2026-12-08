@@ -181,11 +181,31 @@ async def exercise_progress(
 ) -> dict[str, Any]:
     """Évolution d'un exercice : meilleure série et 1RM estimé (Epley) à chaque
     séance, de la plus ancienne à la plus récente."""
-    # Recherche insensible à la casse, sur une partie du nom, dans les titres du catalogue.
-    # On la fait AVANT de lire les séances : une demande ambiguë échoue sans appel inutile.
-    templates = await templates_by_id()
+    # On lit d'abord les séances de la période : on en a besoin pour la recherche par
+    # nom (voir ci-dessous), puis pour calculer la progression.
+    _, workouts = await _workouts_since(ctx, weeks)
+
+    # Le catalogue Hevy est en anglais (« Bench Press (Barbell) »), alors que les séances
+    # portent les noms dans la langue de l'utilisateur (« Développé Couché (Barre) »).
+    # Le modèle passera le nom tel que l'utilisateur le dit : on cherche donc dans les
+    # deux. Les deux dictionnaires associent un id de modèle d'exercice à un titre.
+    catalog = {tid: t["title"] for tid, t in (await templates_by_id()).items()}
+    local = {
+        ex["exercise_template_id"]: ex["title"]
+        for workout in workouts
+        for ex in workout.get("exercises", [])
+        if ex.get("exercise_template_id") and ex.get("title")
+    }
+
+    # Recherche insensible à la casse, sur une partie du nom. `catalog.keys() | local.keys()`
+    # est l'union des ids des deux sources. Pour chaque id retenu, on garde de préférence
+    # le nom vu dans les séances : c'est celui que l'utilisateur connaît.
     needle = exercise.lower()
-    matches = {tid: t["title"] for tid, t in templates.items() if needle in t["title"].lower()}
+    matches = {
+        tid: local.get(tid) or catalog[tid]
+        for tid in catalog.keys() | local.keys()
+        if needle in catalog.get(tid, "").lower() or needle in local.get(tid, "").lower()
+    }
 
     # Les deux erreurs ci-dessous s'adressent au modèle : le message lui dit quoi faire
     # ensuite. Comme OnusError hérite de ToolError, le client reçoit un résultat
@@ -203,7 +223,6 @@ async def exercise_progress(
         examples = ", ".join(sorted(matches.values())[:10])
         raise OnusError(f"{len(matches)} exercices correspondent à « {exercise} », précise le nom. Exemples : {examples}")
 
-    _, workouts = await _workouts_since(ctx, weeks)
     return {
         # Le modèle voit quels exercices ont été retenus : si la recherche a ratissé
         # trop large, il peut le remarquer et le signaler.

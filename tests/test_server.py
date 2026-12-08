@@ -77,3 +77,11 @@ async def test_unknown_exercise_tells_the_model_what_to_do(mcp_client):
     result = await mcp_client.call_tool("exercise_progress", {"exercise": "curl"})
     assert result.is_error
     assert "onus://exercise-templates" in result.content[0].text
+
+
+async def test_exercise_progress_matches_localized_title(mcp_client):
+    """Le catalogue est en anglais, les séances dans la langue de l'utilisateur."""
+    result = await mcp_client.call_tool("exercise_progress", {"exercise": "barre", "weeks": 2})
+    data = result.structured_content
+    assert data["exercices_retenus"] == ["Squat (Barre)"]  # nom des séances, pas « Squat (Barbell) »
+    assert len(data["points"]) == 5

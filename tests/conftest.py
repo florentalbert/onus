@@ -36,7 +36,7 @@ def _workout(i: int) -> dict:
                 {"type": "warmup", "weight_kg": 40, "reps": 10},
                 *[{"type": "normal", "weight_kg": 70 - i, "reps": 8} for _ in range(3)],
             ]},
-            {"exercise_template_id": "SQUAT", "title": "Squat (Barbell)", "sets": [
+            {"exercise_template_id": "SQUAT", "title": "Squat (Barre)", "sets": [  # titre localisé, comme dans Hevy
                 {"type": "normal", "weight_kg": 100, "reps": 5} for _ in range(2)
             ]},
         ],
