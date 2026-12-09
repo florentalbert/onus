@@ -43,6 +43,7 @@ class ApiClient:
         await self._http.aclose()
 
     async def _request(self, method: str, path: str, **kwargs) -> dict:
+        logger.debug("%s %s %s", method, path, kwargs.get("params", ""))
         try:
             response = await self._http.request(method, path, **kwargs)
         except httpx.TimeoutException as exc:
