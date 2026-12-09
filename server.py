@@ -230,6 +230,30 @@ async def exercise_progress(
         "points": progression(workouts, set(matches)),
     }
 
+@mcp.resource("onus://exercise-templates", mime_type="application/json")
+async def exercise_templates() -> dict:
+    """Catalogue des exercices (intégrés et personnalisés) avec leurs groupes
+    musculaires. Sert à trouver un exercise_template_id."""
+    templates = await templates_by_id()
+    return {
+        "exercices": [
+            {
+                "id": t["id"],
+                "titre": t["title"],
+                "principal": t.get("primary_muscle_group"),
+                "secondaires": t.get("secondary_muscle_groups", []),
+                "type": t.get("type"),
+            }
+            for t in templates.values()
+        ]
+    }
+
+
+@mcp.resource("onus://workout/{workout_id}", mime_type="application/json")
+async def workout_detail(workout_id: str) -> dict:
+    """Détail complet d'une séance : exercices et séries."""
+    return await api().get_workout(workout_id)
+
 
 # Lancé directement (python server.py), le serveur parle en stdio. Sous l'Inspector,
 # `mcp run server.py` importe ce module et appelle mcp.run() lui-même.

@@ -85,3 +85,17 @@ async def test_exercise_progress_matches_localized_title(mcp_client):
     data = result.structured_content
     assert data["exercices_retenus"] == ["Squat (Barre)"]  # nom des séances, pas « Squat (Barbell) »
     assert len(data["points"]) == 5
+
+# --- Étapes 5 et 6 -------------------------------------------------------------
+
+async def test_resources(mcp_client):
+    catalog = await mcp_client.read_resource("onus://exercise-templates")
+    assert catalog.contents[0].mime_type == "application/json"
+    assert len(json.loads(catalog.contents[0].text)["exercices"]) == 2
+    workout = await mcp_client.read_resource("onus://workout/w1")
+    assert json.loads(workout.contents[0].text)["id"] == "w1"
+
+
+async def test_unknown_workout_message_reaches_the_client(mcp_client):
+    with pytest.raises(MCPError, match="introuvable"):
+        await mcp_client.read_resource("onus://workout/inconnu")
