@@ -14,11 +14,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Context
+from mcp.server.mcpserver import AcceptedElicitation, Context, Elicit, ElicitationResult, Resolve
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 
-from analysis import progression, summarize_workout, weighted_volume
+from analysis import progression, summarize_workout, target_status, weighted_volume
 from api_client import ApiClient, OnusError
 
 # Les logs partent sur stderr. En transport stdio, c'est essentiel : stdout est réservé
@@ -268,9 +268,64 @@ def weekly_review(
 4. Compare avec mes cibles de volume. Si tu ne les connais pas, demande-les-moi au lieu de les inventer.
 5. Propose au plus trois ajustements concrets pour la semaine suivante."""
 
+# --- Étape 7.5 : elicitation ----------------------------------------------------------
+
+class VolumeTargets(BaseModel):
+    minimum: int = Field(ge=0, le=40, description="Séries par muscle et par semaine, au minimum")
+    maximum: int = Field(ge=1, le=40, description="Séries par muscle et par semaine, au maximum")
+
+
+async def ask_targets() -> Elicit[VolumeTargets]:
+    # Toujours la même question : en mode 2026-07-28, le resolver est rejoué à chaque aller-retour.
+    return Elicit("Quelles sont tes cibles de volume, en séries par muscle et par semaine ?", VolumeTargets)
+
+@mcp.tool(annotations=READ_ONLY)
+async def volume_vs_targets(
+    ctx: Context,
+    targets: Annotated[ElicitationResult[VolumeTargets], Resolve(ask_targets)],
+    weeks: Annotated[int, Field(ge=1, le=12, description="Nombre de semaines glissantes à analyser.")] = 4,
+) -> dict[str, Any]:
+    """Compare le volume pondéré par muscle aux cibles de l'utilisateur, qui lui sont
+    demandées pendant l'appel. Renvoie, pour chaque muscle travaillé, les séries par
+    semaine et un statut : sous la cible, dans la cible ou au-dessus."""
+    # Quand ce corps s'exécute, le SDK a déjà posé la question (resolver ask_targets) et
+    # injecté la réponse dans `targets`. `targets` n'est pas dans le schéma du tool : le
+    # modèle ne peut pas inventer les cibles, seul l'utilisateur les fournit.
+    #
+    # Avec ElicitationResult[...], les trois issues arrivent ici : AcceptedElicitation
+    # (avec .data), DeclinedElicitation et CancelledElicitation. Les deux dernières ne
+    # sont pas des erreurs de protocole : on les transforme en OnusError, dont le message
+    # revient au modèle (is_error) pour qu'il se rabatte sur weekly_volume.
+    if not isinstance(targets, AcceptedElicitation):
+        raise OnusError("L'utilisateur n'a pas donné ses cibles. Utilise weekly_volume sans comparaison.")
+    t = targets.data  # déjà validé par Pydantic contre VolumeTargets (bornes ge/le)
+    # Une contrainte entre deux champs ne s'exprime pas dans le schéma d'un formulaire
+    # d'elicitation (champs simples uniquement) : on la vérifie ici.
+    if t.minimum > t.maximum:
+        raise OnusError("Cibles incohérentes : le minimum dépasse le maximum. Redemande-les à l'utilisateur.")
+
+    # Un tool décoré reste une fonction Python : on réutilise weekly_volume avec le même
+    # ctx, ce qui garde ses notifications de progression.
+    summary = await weekly_volume(ctx, weeks)
+    return {
+        "cibles": {"minimum": t.minimum, "maximum": t.maximum},
+        "muscles": {
+            muscle: {"series_par_semaine": sets, "statut": target_status(sets, t.minimum, t.maximum)}
+            for muscle, sets in summary["series_ponderees_par_semaine"].items()
+        },
+    }
+
 
 
 # Lancé directement (python server.py), le serveur parle en stdio. Sous l'Inspector,
 # `mcp run server.py` importe ce module et appelle mcp.run() lui-même.
 if __name__ == "__main__":
-    mcp.run()
+    if os.environ.get("MCP_TRANSPORT") == "streamable-http":
+        mcp.run(
+            transport="streamable-http",
+            port=int(os.environ.get("MCP_PORT", "8000")),
+            stateless_http=True,
+        )
+    else:
+        mcp.run()
+

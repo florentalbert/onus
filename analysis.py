@@ -104,3 +104,12 @@ def progression(workouts: list[dict], template_ids: set[str]) -> list[dict]:
                 "series_de_travail": len(sets),
             })
     return points
+
+
+def target_status(sets: float, minimum: int, maximum: int) -> str:
+    """Situe un volume hebdomadaire par rapport à une fourchette de séries."""
+    if sets < minimum:
+        return "sous la cible"
+    if sets > maximum:
+        return "au-dessus"
+    return "dans la cible"

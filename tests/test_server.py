@@ -103,3 +103,40 @@ async def test_unknown_workout_message_reaches_the_client(mcp_client):
 async def test_weekly_review_prompt(mcp_client):
     prompt = await mcp_client.get_prompt("weekly_review", {"semaines": "2"})
     assert "weeks=2" in prompt.messages[0].content.text
+
+
+# --- Étape 7.5 -----------------------------------------------------------------
+
+def answering(action: str, content: dict | None = None):
+    """Fabrique un callback d'elicitation qui répond toujours la même chose."""
+    questions: list[str] = []
+
+    async def callback(context, params):
+        questions.append(params.message)
+        return ElicitResult(action=action, content=content)
+
+    return callback, questions
+
+
+async def test_volume_vs_targets_asks_then_compares(api_calls, mode):
+    callback, questions = answering("accept", {"minimum": 5, "maximum": 8})
+    async with Client(server.mcp, mode=mode, elicitation_callback=callback) as client:
+        result = await client.call_tool("volume_vs_targets", {"weeks": 1})
+    assert len(questions) == 1
+    muscles = result.structured_content["muscles"]
+    assert muscles["chest"]["statut"] == "au-dessus"          # 9 séries
+    assert muscles["quadriceps"]["statut"] == "dans la cible"  # 6 séries
+    assert muscles["triceps"]["statut"] == "sous la cible"     # 4,5 séries
+
+
+async def test_volume_vs_targets_when_user_declines(api_calls, mode):
+    callback, _ = answering("decline")
+    async with Client(server.mcp, mode=mode, elicitation_callback=callback) as client:
+        result = await client.call_tool("volume_vs_targets", {})
+    assert result.is_error
+    assert "weekly_volume" in result.content[0].text
+
+
+async def test_targets_are_not_in_schema(mcp_client):
+    tools = {t.name: t for t in (await mcp_client.list_tools()).tools}
+    assert "targets" not in tools["volume_vs_targets"].input_schema["properties"]
