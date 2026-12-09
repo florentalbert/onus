@@ -254,6 +254,21 @@ async def workout_detail(workout_id: str) -> dict:
     """Détail complet d'une séance : exercices et séries."""
     return await api().get_workout(workout_id)
 
+@mcp.prompt(title="Bilan hebdomadaire")
+def weekly_review(
+    semaines: Annotated[str, Field(description="Nombre de semaines à analyser, ex. 1")] = "1",
+    objectif: Annotated[str, Field(description="Objectif prioritaire, ex. hypertrophie")] = "hypertrophie",
+) -> str:
+    """Bilan d'entraînement guidé à partir des données de séances."""
+    return f"""Fais le bilan de mes {semaines} dernière(s) semaine(s) d'entraînement. Objectif : {objectif}.
+
+1. Appelle list_recent_workouts pour voir les séances.
+2. Appelle weekly_volume avec weeks={semaines}.
+3. Présente un tableau du volume pondéré par groupe musculaire, en séries par semaine.
+4. Compare avec mes cibles de volume. Si tu ne les connais pas, demande-les-moi au lieu de les inventer.
+5. Propose au plus trois ajustements concrets pour la semaine suivante."""
+
+
 
 # Lancé directement (python server.py), le serveur parle en stdio. Sous l'Inspector,
 # `mcp run server.py` importe ce module et appelle mcp.run() lui-même.

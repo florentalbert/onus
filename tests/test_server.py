@@ -99,3 +99,7 @@ async def test_resources(mcp_client):
 async def test_unknown_workout_message_reaches_the_client(mcp_client):
     with pytest.raises(MCPError, match="introuvable"):
         await mcp_client.read_resource("onus://workout/inconnu")
+
+async def test_weekly_review_prompt(mcp_client):
+    prompt = await mcp_client.get_prompt("weekly_review", {"semaines": "2"})
+    assert "weeks=2" in prompt.messages[0].content.text
